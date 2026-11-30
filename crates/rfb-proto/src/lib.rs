@@ -749,7 +749,9 @@ impl AppleSession {
                     out.truncate(produced);
                     return Ok(out);
                 }
-                0x451 | 0x453 => {
+                // 0x453 vendor keysyms, 0x455 keyboard input source and 0x456
+                // device info share one shape: u16 length, then that many bytes.
+                0x451 | 0x453 | 0x455 | 0x456 => {
                     while pending.len() < 18 {
                         let body = self.recv_message()?;
                         pending.extend_from_slice(&body);
@@ -1579,7 +1581,10 @@ impl SessionReader {
                         pending.drain(..14 + plen);
                         rects.push(RectUpdate { x, y, w, h, encoding: enc, pixels: Vec::new() });
                     }
-                    0x453 => {
+                    // Apple metadata with a u16 length prefix: 0x453 vendor
+                    // keysyms, 0x455 keyboard input source, 0x456 device info.
+                    // The server can send 0x455 unrequested; skip it.
+                    0x453 | 0x455 | 0x456 => {
                         self.ensure(pending, 14)?;
                         let plen = be16(&pending[12..14]) as usize;
                         self.ensure(pending, 14 + plen)?;
@@ -2073,5 +2078,81 @@ mod tests {
         let last = c.len() - 1;
         c[last] ^= 0x80;
         assert!(dec.decrypt(&c).is_err());
+    }
+
+    /// A `SessionReader` over a loopback socket, with both directions of the
+    /// record layer keyed alike so the test can encrypt what the reader
+    /// decrypts.
+    fn loopback_reader() -> (SessionReader, TcpStream, RecordCipher) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let key = [7u8; 16];
+        let iv = [9u8; 16];
+        let reader = SessionReader {
+            stream: client,
+            recv: RecordCipher::new(&key, &iv),
+            info: ServerInfo {
+                width: 64,
+                height: 64,
+                pixel_format: [0; 16],
+                name: Vec::new(),
+            },
+            zlib: flate2::Decompress::new(true),
+            debug_control: false,
+            pending_clipboard: Vec::new(),
+            pending_filecopy: Vec::new(),
+            clipboard_changed: false,
+            pending: Vec::new(),
+            tier_zlib: None,
+            cursor_cache: HashMap::new(),
+            activity: None,
+            idle: None,
+        };
+        (reader, server, RecordCipher::new(&key, &iv))
+    }
+
+    fn send_record(server: &mut TcpStream, cipher: &mut RecordCipher, body: &[u8]) {
+        let ct = cipher.encrypt(body);
+        server.write_all(&(ct.len() as u16).to_be_bytes()).unwrap();
+        server.write_all(&ct).unwrap();
+    }
+
+    fn rect_header(x: u16, y: u16, w: u16, h: u16, encoding: u32) -> Vec<u8> {
+        let mut b = Vec::with_capacity(12);
+        for v in [x, y, w, h] {
+            b.extend_from_slice(&v.to_be_bytes());
+        }
+        b.extend_from_slice(&encoding.to_be_bytes());
+        b
+    }
+
+    /// macOS sends Apple metadata rectangles (0x455 keyboard input source,
+    /// 0x456 device info) without being asked. Each is a u16 length and that
+    /// many bytes; the reader must skip it and stay in sync with the next
+    /// rectangle instead of ending the session.
+    #[test]
+    fn read_update_skips_length_prefixed_apple_metadata() {
+        for encoding in [0x453u32, 0x455, 0x456] {
+            let (mut reader, mut server, mut cipher) = loopback_reader();
+            let payload = b"com.apple.keylayout.US";
+            let mut body = vec![0, 0, 0, 2];
+            body.extend(rect_header(0, 0, 0, 0, encoding));
+            body.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            body.extend_from_slice(payload);
+            // 0x44c reports a pointer position and has no payload, so it
+            // shows whether the reader resumed at the right byte.
+            body.extend(rect_header(12, 34, 0, 0, 0x44c));
+            send_record(&mut server, &mut cipher, &body);
+
+            let update = reader
+                .read_update()
+                .unwrap_or_else(|e| panic!("encoding 0x{encoding:x}: {e}"));
+            assert_eq!(update.cursor_position, Some((12, 34)), "encoding 0x{encoding:x}");
+            assert!(reader.pending.is_empty(), "encoding 0x{encoding:x}");
+        }
     }
 }
